@@ -5,6 +5,8 @@ import logging
 import os
 import pprint
 import re
+import shutil
+import tempfile
 import time
 
 from concurrent import futures
@@ -80,8 +82,14 @@ class Replicator:
         return self._config.get(key, default)
 
     def save_state(self):
-        with open(self.state_path, "w") as file:
-            yaml.dump(self.state, file)
+        # Keep the previous checkpoint intact if writing the next one fails.
+        with tempfile.TemporaryDirectory(dir=self.output_path) as tmpdir:
+            pending = os.path.join(tmpdir, "state.yml")
+            with open(pending, "w") as file:
+                yaml.dump(self.state, file)
+            if os.path.exists(self.state_path):
+                shutil.copymode(self.state_path, pending)
+            os.replace(pending, self.state_path)
 
     def sync(self, project=None):
         log.info("Replicator Started")
@@ -103,6 +111,7 @@ class Replicator:
 
     def sync_images(self, project=None):
         project = project or self.project
+        saved = False
         for image in self.images_to_download(project=project):
             if self.config("dry_run"):
                 click.echo("[dry-run] clone_image({}, {}, {})".format(image.name, image.tag, image.docker_id))
@@ -110,8 +119,12 @@ class Replicator:
             log.info("Pulling {}:{}".format(image.name, image.tag))
             self.clone_image(image.name, image.tag, image.docker_id)  # independent
             self.state[image.name][image.tag] = image.docker_id  # dep [clone]
+            self.save_state()
+            saved = True
             yield image
-        self.save_state()
+        if not saved:
+            # Empty syncs and dry runs also create the state file.
+            self.save_state()
 
     def images_to_download(self, project=None):
         project = project or self.project
